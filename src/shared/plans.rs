@@ -20,7 +20,14 @@ pub fn is_pro_owner_email(email: &str) -> bool {
 }
 
 pub fn is_pro_plan(plan: &str, email: &str) -> bool {
-    plan.trim().eq_ignore_ascii_case("pro") || is_pro_owner_email(email)
+    let normalized = plan.trim();
+    if normalized.eq_ignore_ascii_case("pro") {
+        return true;
+    }
+    if normalized.eq_ignore_ascii_case("free") {
+        return false;
+    }
+    is_pro_owner_email(email)
 }
 
 pub fn ai_monthly_limit(plan: &str, email: &str) -> i32 {
