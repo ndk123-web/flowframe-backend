@@ -19,9 +19,15 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reqwest = { version = "0.12", features = ["json"] }
+dodopayments = "1.128.0"
 
 dotenvy = "0.15"
 
 anyhow = "1"
 jsonwebtoken = "9"
 bcrypt = "0.15"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+subtle = "2"
+hex = "0.4"

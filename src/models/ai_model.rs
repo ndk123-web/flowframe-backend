@@ -7,6 +7,8 @@ pub struct AiUsage {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub user_id: ObjectId,
+    #[serde(default)]
+    pub period_key: String,
     pub request_count: i32,
     #[serde(default = "DateTime::now")]
     pub created_at: DateTime,

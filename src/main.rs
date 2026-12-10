@@ -6,7 +6,6 @@ use axum::{
     Router,
 };
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -15,6 +14,7 @@ mod db;
 mod dtos;
 mod handlers;
 mod middleware;
+mod migrations;
 mod models;
 mod repositories;
 mod routes;
@@ -26,6 +26,7 @@ mod utils;
 use config::configs::Config;
 use db::connections::create_database;
 use routes::auth_routes::auth_router;
+use routes::billing_routes::{billing_router, billing_webhook_router};
 use routes::diagram_routes::{diagram_router, share_diagram_router};
 use routes::workspace_routes::workspace_router;
 use routes::ai_routes::ai_router;
@@ -68,6 +69,32 @@ async fn main() {
 
     println!("{:?}/{:?}", config.database_url, config.database_name);
 
+    let migration_mode = std::env::var("MIGRATION_MODE")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if migration_mode == "dry-run" || migration_mode == "apply" {
+        let dry_run = migration_mode != "apply";
+        match migrations::run_migrations(&db, dry_run).await {
+            Ok(report) => report.print(),
+            Err(err) => {
+                eprintln!("Billing migration failed: {}", err);
+                if !dry_run {
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if std::env::var("MIGRATION_EXIT").map(|v| v == "1").unwrap_or(false) {
+            println!("MIGRATION_EXIT set; exiting before server start.");
+            return;
+        }
+    } else {
+        println!(
+            "Billing migration skipped. Set MIGRATION_MODE=dry-run to report or MIGRATION_MODE=apply to migrate."
+        );
+    }
+
     let app_state = Arc::new(AppState::new(config, db));
 
     let allowed_origins = [
@@ -86,6 +113,8 @@ async fn main() {
     let app = Router::new()
         .route("/", get(index_fn))
         .nest("/api/auth", auth_router())
+        .nest("/api/billing", billing_router(app_state.clone()))
+        .nest("/api/billing", billing_webhook_router())
         .nest("/api/share", share_diagram_router())
         .nest("/api/workspaces", workspace_router(app_state.clone()))
         .nest("/api/workspaces", diagram_router(app_state.clone()))
