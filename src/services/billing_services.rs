@@ -52,6 +52,20 @@ pub struct BillingStatusResponse {
     pub cancel_at_period_end: bool,
 }
 
+#[derive(Debug, Serialize)]
+pub struct OrderStatusResponse {
+    pub order_id: String,
+    pub status: String,
+    pub plan: String,
+    pub currency: String,
+    pub amount: i64,
+    pub failure_reason: Option<String>,
+    pub subscription_status: Option<String>,
+    pub active_subscription_id: Option<String>,
+    pub current_period_end: Option<i64>,
+    pub cancel_at_period_end: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum WebhookResult {
     Processed,
@@ -262,6 +276,50 @@ impl BillingService {
             subscription_status: user.subscription_status,
             active_subscription_id: user.active_subscription_id,
             current_period_end: active.and_then(|sub| sub.current_period_end.map(|dt| dt.timestamp_millis())),
+            cancel_at_period_end: active.map(|sub| sub.cancel_at_period_end).unwrap_or(false),
+        })
+    }
+
+    pub async fn get_order_status(
+        &self,
+        user_id_str: &str,
+        order_id_str: &str,
+    ) -> Result<OrderStatusResponse> {
+        let user_id = ObjectId::parse_str(user_id_str).map_err(|_| anyhow!("Invalid user id"))?;
+        let order_id =
+            ObjectId::parse_str(order_id_str).map_err(|_| anyhow!("Invalid order id"))?;
+        let order = self
+            .repo
+            .find_order_by_id(&order_id)
+            .await?
+            .ok_or_else(|| anyhow!("Order not found"))?;
+
+        if order.user_id != user_id {
+            return Err(anyhow!("Order not found"));
+        }
+
+        let user = self
+            .auth_repo
+            .find_by_id(&user_id)
+            .await?
+            .ok_or_else(|| anyhow!("User not found"))?;
+        let subscriptions = self.repo.find_subscriptions_by_user(&user_id).await?;
+        let now = DateTime::now();
+        let active = subscriptions
+            .iter()
+            .find(|subscription| subscription_is_entitled(subscription, now));
+
+        Ok(OrderStatusResponse {
+            order_id: order_id.to_hex(),
+            status: order.status,
+            plan: user.plan,
+            currency: order.currency,
+            amount: order.amount,
+            failure_reason: order.failure_reason,
+            subscription_status: user.subscription_status,
+            active_subscription_id: user.active_subscription_id,
+            current_period_end: active
+                .and_then(|sub| sub.current_period_end.map(|dt| dt.timestamp_millis())),
             cancel_at_period_end: active.map(|sub| sub.cancel_at_period_end).unwrap_or(false),
         })
     }
