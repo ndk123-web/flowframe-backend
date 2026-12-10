@@ -21,18 +21,23 @@ impl AiRepository {
         }
     }
 
-    /// Read current usage count for a user
-    pub async fn get_usage_count(&self, user_id: &ObjectId) -> Result<i32> {
+    /// Read current usage count for a user in a specific UTC monthly period
+    pub async fn get_usage_count(&self, user_id: &ObjectId, period_key: &str) -> Result<i32> {
         let res = self
             .usage_collection
-            .find_one(doc! { "user_id": user_id })
+            .find_one(doc! { "user_id": user_id, "period_key": period_key })
             .await?;
         Ok(res.map(|u| u.request_count).unwrap_or(0))
     }
 
     /// Check if user is eligible to send an AI request (< max_limit) without incrementing
-    pub async fn check_can_request(&self, user_id: &ObjectId, max_limit: i32) -> Result<bool> {
-        let count = self.get_usage_count(user_id).await?;
+    pub async fn check_can_request(
+        &self,
+        user_id: &ObjectId,
+        period_key: &str,
+        max_limit: i32,
+    ) -> Result<bool> {
+        let count = self.get_usage_count(user_id, period_key).await?;
         Ok(count < max_limit)
     }
 
@@ -41,62 +46,83 @@ impl AiRepository {
     pub async fn check_and_increment_usage(
         &self,
         user_id: &ObjectId,
+        period_key: &str,
         max_limit: i32,
     ) -> Result<Option<AiUsage>> {
         let now = DateTime::now();
-
-        // 1. Try to atomically find and increment if request_count < max_limit
-        let filter = doc! {
-            "user_id": user_id,
-            "request_count": { "$lt": max_limit }
-        };
-        let update = doc! {
-            "$inc": { "request_count": 1 },
-            "$set": { "updated_at": now }
-        };
         let options = FindOneAndUpdateOptions::builder()
             .return_document(mongodb::options::ReturnDocument::After)
             .build();
 
-        if let Some(updated) = self
-            .usage_collection
-            .find_one_and_update(filter, update)
-            .with_options(options)
-            .await?
-        {
-            return Ok(Some(updated));
-        }
-
-        // 2. If not updated, check if document exists at all
-        let existing = self
-            .usage_collection
-            .find_one(doc! { "user_id": user_id })
-            .await?;
-
-        if existing.is_none() {
-            // User has no record yet -> Insert initial usage with 1
-            let new_usage = AiUsage {
-                id: None,
-                user_id: *user_id,
-                request_count: 1,
-                created_at: now,
-                updated_at: now,
+        for _attempt in 0..2 {
+            // 1. Try to atomically find and increment if request_count < max_limit
+            let filter = doc! {
+                "user_id": user_id,
+                "period_key": period_key,
+                "request_count": { "$lt": max_limit }
             };
-            let insert_res = self.usage_collection.insert_one(&new_usage).await?;
-            let mut created = new_usage;
-            created.id = insert_res.inserted_id.as_object_id();
-            return Ok(Some(created));
+            let update = doc! {
+                "$inc": { "request_count": 1 },
+                "$set": { "updated_at": now }
+            };
+
+            if let Some(updated) = self
+                .usage_collection
+                .find_one_and_update(filter, update)
+                .with_options(options.clone())
+                .await?
+            {
+                return Ok(Some(updated));
+            }
+
+            // 2. If not updated, check if document exists for this period
+            let existing = self
+                .usage_collection
+                .find_one(doc! { "user_id": user_id, "period_key": period_key })
+                .await?;
+
+            if existing.is_none() {
+                // First request in this period -> insert initial usage with 1
+                let new_usage = AiUsage {
+                    id: None,
+                    user_id: *user_id,
+                    period_key: period_key.to_string(),
+                    request_count: 1,
+                    created_at: now,
+                    updated_at: now,
+                };
+
+                match self.usage_collection.insert_one(&new_usage).await {
+                    Ok(insert_res) => {
+                        let mut created = new_usage;
+                        created.id = insert_res.inserted_id.as_object_id();
+                        return Ok(Some(created));
+                    }
+                    Err(err) => {
+                        // Concurrent first request or unique-index race: retry increment once.
+                        if err.to_string().contains("E11000")
+                            || err.to_string().to_lowercase().contains("duplicate key")
+                        {
+                            continue;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
+
+            // 3. User already has request_count >= max_limit for this period
+            return Ok(None);
         }
 
-        // 3. User already has request_count >= max_limit
         Ok(None)
     }
 
     /// Decrement usage count (refund) if any failure occurred after incrementing
-    pub async fn decrement_usage(&self, user_id: &ObjectId) -> Result<()> {
+    pub async fn decrement_usage(&self, user_id: &ObjectId, period_key: &str) -> Result<()> {
         let now = DateTime::now();
         let filter = doc! {
             "user_id": user_id,
+            "period_key": period_key,
             "request_count": { "$gt": 0 }
         };
         let update = doc! {
@@ -107,10 +133,10 @@ impl AiRepository {
         Ok(())
     }
 
-    /// Reset usage count to 0 for a user
-    pub async fn reset_usage(&self, user_id: &ObjectId) -> Result<()> {
+    /// Reset usage count to 0 for a user in a specific period
+    pub async fn reset_usage(&self, user_id: &ObjectId, period_key: &str) -> Result<()> {
         let now = DateTime::now();
-        let filter = doc! { "user_id": user_id };
+        let filter = doc! { "user_id": user_id, "period_key": period_key };
         let update = doc! {
             "$set": { "request_count": 0, "updated_at": now }
         };

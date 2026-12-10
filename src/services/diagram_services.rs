@@ -2,8 +2,10 @@ use crate::dtos::diagram_dto::{
     CreateDiagramRequest, DiagramResponse, RecentDiagramResponse, UpdateDiagramRequest,
 };
 use crate::models::diagram_model::Diagram;
+use crate::repositories::auth_repositories::AuthRepository;
 use crate::repositories::diagram_repository::DiagramRepository;
 use crate::repositories::workspace_repository::WorkspaceRepository;
+use crate::shared::plans;
 use anyhow::{anyhow, Result};
 use bson::oid::ObjectId;
 use bson::DateTime;
@@ -12,13 +14,19 @@ use bson::DateTime;
 pub struct DiagramService {
     diagram_repo: DiagramRepository,
     workspace_repo: WorkspaceRepository,
+    auth_repo: AuthRepository,
 }
 
 impl DiagramService {
-    pub fn new(diagram_repo: DiagramRepository, workspace_repo: WorkspaceRepository) -> Self {
+    pub fn new(
+        diagram_repo: DiagramRepository,
+        workspace_repo: WorkspaceRepository,
+        auth_repo: AuthRepository,
+    ) -> Self {
         Self {
             diagram_repo,
             workspace_repo,
+            auth_repo,
         }
     }
 
@@ -38,10 +46,20 @@ impl DiagramService {
             .await?
             .ok_or_else(|| anyhow!("Workspace not found"))?;
 
-        // Enforce 5 diagram limit per workspace
+        let user = self
+            .auth_repo
+            .find_by_id(&user_id)
+            .await?
+            .ok_or_else(|| anyhow!("User not found"))?;
+        let diagram_limit = plans::diagram_limit(&user.plan, &user.email);
+
         let existing = self.diagram_repo.find_by_workspace(&ws_id, &user_id).await?;
-        if existing.len() >= 5 {
-            return Err(anyhow!("Diagram limit reached (5/5) for this workspace"));
+        if existing.len() >= diagram_limit {
+            return Err(anyhow!(
+                "Diagram limit reached ({}/{} for your plan)",
+                existing.len(),
+                diagram_limit
+            ));
         }
 
         let now = DateTime::now();

@@ -8,6 +8,12 @@ pub struct Config {
     pub gemini_api_key: String,
     pub gemini_model: String,
     pub openrouter_api_key: String,
+    pub dodo_api_base: String,
+    pub dodo_api_key: String,
+    pub dodo_webhook_secret: String,
+    pub dodo_product_id_inr: String,
+    pub dodo_product_id_usd: String,
+    pub frontend_url: String,
 }
 
 impl Config {
@@ -24,6 +30,21 @@ impl Config {
         let gemini_model = env::var("GEMINI_MODEL")
             .unwrap_or_else(|_| "gemini-flash-latest".to_string());
         let openrouter_api_key = env::var("OPENROUTER_API_KEY").unwrap_or_default();
+        let dodo_api_base = env::var("DODO_API_BASE")
+            .unwrap_or_else(|_| "https://test.dodopayments.com".to_string());
+        let dodo_api_key = env::var("DODO_TEST_APIKEY")
+            .or_else(|_| env::var("DODO_API_KEY"))
+            .unwrap_or_default();
+        let dodo_webhook_secret = env::var("DODO_WEBHOOK_APIKEY")
+            .or_else(|_| env::var("DODO_WEBHOOK_SECRET"))
+            .unwrap_or_default();
+        let dodo_product_id_inr = env::var("DODO_PRO_PRODUCTID_INR")
+            .or_else(|_| env::var("DODO_PRO_PRODUCTID"))
+            .unwrap_or_default();
+        let dodo_product_id_usd = env::var("DODO_PRO_PRODUCTID_USD")
+            .unwrap_or_default();
+        let frontend_url = env::var("FRONTEND_URL")
+            .unwrap_or_else(|_| "http://localhost:3000".to_string());
 
         Self {
             database_url,
@@ -32,6 +53,12 @@ impl Config {
             gemini_api_key,
             gemini_model,
             openrouter_api_key,
+            dodo_api_base,
+            dodo_api_key,
+            dodo_webhook_secret,
+            dodo_product_id_inr,
+            dodo_product_id_usd,
+            frontend_url,
         }
     }
 }

@@ -3,8 +3,11 @@ use crate::dtos::ai_dto::{
 };
 use crate::models::ai_model::AiChatMessage;
 use crate::repositories::ai_repository::AiRepository;
+use crate::repositories::auth_repositories::AuthRepository;
 use crate::repositories::diagram_repository::DiagramRepository;
 use crate::repositories::workspace_repository::WorkspaceRepository;
+use crate::shared::plans;
+use crate::utils::period::current_period_key;
 use anyhow::{anyhow, Result};
 use bson::oid::ObjectId;
 use bson::DateTime;
@@ -13,11 +16,10 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::sleep;
 
-pub const MAX_AI_REQUESTS: i32 = 5;
-
 #[derive(Clone)]
 pub struct AiService {
     ai_repo: AiRepository,
+    auth_repo: AuthRepository,
     workspace_repo: WorkspaceRepository,
     diagram_repo: DiagramRepository,
     http_client: Client,
@@ -29,6 +31,7 @@ pub struct AiService {
 impl AiService {
     pub fn new(
         ai_repo: AiRepository,
+        auth_repo: AuthRepository,
         workspace_repo: WorkspaceRepository,
         diagram_repo: DiagramRepository,
         gemini_api_key: String,
@@ -42,6 +45,7 @@ impl AiService {
 
         Self {
             ai_repo,
+            auth_repo,
             workspace_repo,
             diagram_repo,
             http_client,
@@ -49,6 +53,16 @@ impl AiService {
             gemini_model,
             openrouter_api_key,
         }
+    }
+
+    async fn resolve_plan_and_limit(&self, user_id: &ObjectId) -> Result<(String, i32)> {
+        let user = self
+            .auth_repo
+            .find_by_id(user_id)
+            .await?
+            .ok_or_else(|| anyhow!("User not found"))?;
+        let limit = plans::ai_monthly_limit(&user.plan, &user.email);
+        Ok((current_period_key(), limit))
     }
 
     /// Process an incoming AI request (ASK, ANALYZE, or MODIFY)
@@ -87,12 +101,16 @@ impl AiService {
         }
 
         // 3. Pre-check usage eligibility BEFORE calling Gemini (DO NOT increment yet!)
-        let current_count = self.ai_repo.get_usage_count(&user_id).await?;
-        if current_count >= MAX_AI_REQUESTS {
+        let (period_key, ai_limit) = self.resolve_plan_and_limit(&user_id).await?;
+        let current_count = self
+            .ai_repo
+            .get_usage_count(&user_id, &period_key)
+            .await?;
+        if current_count >= ai_limit {
             return Err(anyhow!(
                 "AI usage limit reached ({}/{}). Please upgrade for more requests.",
-                MAX_AI_REQUESTS,
-                MAX_AI_REQUESTS
+                ai_limit,
+                ai_limit
             ));
         }
 
@@ -140,23 +158,23 @@ impl AiService {
         // 8. ATOMIC POST-INCREMENT: Increment user usage ONLY AFTER Gemini successfully responded!
         let usage = match self
             .ai_repo
-            .check_and_increment_usage(&user_id, MAX_AI_REQUESTS)
+            .check_and_increment_usage(&user_id, &period_key, ai_limit)
             .await?
         {
             Some(u) => u,
             None => {
                 return Err(anyhow!(
                     "AI usage limit reached ({}/{}). Please upgrade for more requests.",
-                    MAX_AI_REQUESTS,
-                    MAX_AI_REQUESTS
+                    ai_limit,
+                    ai_limit
                 ));
             }
         };
 
         let current_usage_dto = AiUsageDto {
             used: usage.request_count,
-            limit: MAX_AI_REQUESTS,
-            remaining: (MAX_AI_REQUESTS - usage.request_count).max(0),
+            limit: ai_limit,
+            remaining: (ai_limit - usage.request_count).max(0),
         };
 
         // 9. Persist User Message & Assistant Message in isolated history
@@ -415,18 +433,23 @@ No credits were deducted. Please retry in a moment. Last Gemini error: {}",
     /// Read usage statistics for a user
     pub async fn get_usage(&self, user_id_str: &str) -> Result<AiUsageDto> {
         let user_id = ObjectId::parse_str(user_id_str)?;
-        let count = self.ai_repo.get_usage_count(&user_id).await?;
+        let (period_key, ai_limit) = self.resolve_plan_and_limit(&user_id).await?;
+        let count = self
+            .ai_repo
+            .get_usage_count(&user_id, &period_key)
+            .await?;
         Ok(AiUsageDto {
             used: count,
-            limit: MAX_AI_REQUESTS,
-            remaining: (MAX_AI_REQUESTS - count).max(0),
+            limit: ai_limit,
+            remaining: (ai_limit - count).max(0),
         })
     }
 
     /// Reset usage statistics for a user (e.g. after transient failures)
     pub async fn reset_usage(&self, user_id_str: &str) -> Result<()> {
         let user_id = ObjectId::parse_str(user_id_str)?;
-        self.ai_repo.reset_usage(&user_id).await
+        let (period_key, _) = self.resolve_plan_and_limit(&user_id).await?;
+        self.ai_repo.reset_usage(&user_id, &period_key).await
     }
 
     /// Get isolated history for a diagram
@@ -459,11 +482,15 @@ No credits were deducted. Please retry in a moment. Last Gemini error: {}",
             })
             .collect();
 
-        let count = self.ai_repo.get_usage_count(&user_id).await?;
+        let (period_key, ai_limit) = self.resolve_plan_and_limit(&user_id).await?;
+        let count = self
+            .ai_repo
+            .get_usage_count(&user_id, &period_key)
+            .await?;
         let usage = AiUsageDto {
             used: count,
-            limit: MAX_AI_REQUESTS,
-            remaining: (MAX_AI_REQUESTS - count).max(0),
+            limit: ai_limit,
+            remaining: (ai_limit - count).max(0),
         };
 
         Ok(AiHistoryResponse {

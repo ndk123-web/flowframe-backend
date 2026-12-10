@@ -1,7 +1,9 @@
 use crate::dtos::workspace_dto::{CreateWorkspaceRequest, UpdateWorkspaceRequest, WorkspaceResponse};
 use crate::models::workspace_model::Workspace;
+use crate::repositories::auth_repositories::AuthRepository;
 use crate::repositories::diagram_repository::DiagramRepository;
 use crate::repositories::workspace_repository::WorkspaceRepository;
+use crate::shared::plans;
 use anyhow::{anyhow, Result};
 use bson::oid::ObjectId;
 use bson::DateTime;
@@ -10,13 +12,19 @@ use bson::DateTime;
 pub struct WorkspaceService {
     workspace_repo: WorkspaceRepository,
     diagram_repo: DiagramRepository,
+    auth_repo: AuthRepository,
 }
 
 impl WorkspaceService {
-    pub fn new(workspace_repo: WorkspaceRepository, diagram_repo: DiagramRepository) -> Self {
+    pub fn new(
+        workspace_repo: WorkspaceRepository,
+        diagram_repo: DiagramRepository,
+        auth_repo: AuthRepository,
+    ) -> Self {
         Self {
             workspace_repo,
             diagram_repo,
+            auth_repo,
         }
     }
 
@@ -27,10 +35,20 @@ impl WorkspaceService {
     ) -> Result<WorkspaceResponse> {
         let user_id = ObjectId::parse_str(user_id_str)?;
 
-        // Enforce 5 workspace limit per user
+        let user = self
+            .auth_repo
+            .find_by_id(&user_id)
+            .await?
+            .ok_or_else(|| anyhow!("User not found"))?;
+        let workspace_limit = plans::workspace_limit(&user.plan, &user.email);
+
         let existing = self.workspace_repo.find_by_user(&user_id).await?;
-        if existing.len() >= 5 {
-            return Err(anyhow!("Workspace limit reached (5/5 for Personal Plan)"));
+        if existing.len() >= workspace_limit {
+            return Err(anyhow!(
+                "Workspace limit reached ({}/{} for your plan)",
+                existing.len(),
+                workspace_limit
+            ));
         }
 
         let now = DateTime::now();

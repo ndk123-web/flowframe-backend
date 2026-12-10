@@ -1,0 +1,869 @@
+use crate::config::configs::Config;
+use crate::models::billing_model::*;
+use crate::repositories::auth_repositories::AuthRepository;
+use crate::repositories::billing_repository::{BillingRepository, WebhookClaim};
+use anyhow::{anyhow, Result};
+use axum::http::HeaderMap;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use bson::{doc, oid::ObjectId, DateTime, Document};
+use chrono::{DateTime as ChronoDateTime, Utc};
+use hmac::{Hmac, Mac};
+use reqwest::Client;
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::Sha256;
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+
+const INR_AMOUNT_PAISE: i64 = 39900;
+const USD_AMOUNT_CENTS: i64 = 799;
+const GRACE_PERIOD_MS: i64 = 3 * 24 * 60 * 60 * 1000;
+const DEFAULT_PERIOD_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+#[derive(Clone)]
+pub struct BillingService {
+    repo: BillingRepository,
+    auth_repo: AuthRepository,
+    http_client: Client,
+    api_base: String,
+    api_key: String,
+    webhook_secret: String,
+    product_id_inr: String,
+    product_id_usd: String,
+    frontend_url: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckoutResponse {
+    pub checkout_url: String,
+    pub session_id: String,
+    pub order_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BillingStatusResponse {
+    pub plan: String,
+    pub subscription_status: Option<String>,
+    pub active_subscription_id: Option<String>,
+    pub current_period_end: Option<i64>,
+    pub cancel_at_period_end: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WebhookResult {
+    Processed,
+    Duplicate,
+}
+
+impl BillingService {
+    pub fn new(repo: BillingRepository, auth_repo: AuthRepository, config: &Config) -> Self {
+        let http_client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
+
+        Self {
+            repo,
+            auth_repo,
+            http_client,
+            api_base: config.dodo_api_base.clone(),
+            api_key: config.dodo_api_key.clone(),
+            webhook_secret: config.dodo_webhook_secret.clone(),
+            product_id_inr: config.dodo_product_id_inr.clone(),
+            product_id_usd: config.dodo_product_id_usd.clone(),
+            frontend_url: config.frontend_url.clone(),
+        }
+    }
+
+    pub async fn create_checkout(
+        &self,
+        user_id_str: &str,
+        requested_currency: Option<&str>,
+    ) -> Result<CheckoutResponse> {
+        if self.api_key.trim().is_empty() {
+            return Err(anyhow!("Billing is not configured: missing Dodo API key"));
+        }
+
+        let user_id = ObjectId::parse_str(user_id_str)?;
+        let user = self
+            .auth_repo
+            .find_by_id(&user_id)
+            .await?
+            .ok_or_else(|| anyhow!("User not found"))?;
+
+        if user.plan == PLAN_PRO
+            && user.subscription_status.as_deref() == Some(SUBSCRIPTION_STATUS_ACTIVE)
+        {
+            return Err(anyhow!("User already has an active Pro subscription"));
+        }
+
+        let currency = requested_currency
+            .unwrap_or("INR")
+            .trim()
+            .to_uppercase();
+        let (product_id, amount, currency_code) = match currency.as_str() {
+            "USD" => (
+                self.product_id_usd.trim(),
+                USD_AMOUNT_CENTS,
+                "USD".to_string(),
+            ),
+            "INR" => (
+                self.product_id_inr.trim(),
+                INR_AMOUNT_PAISE,
+                "INR".to_string(),
+            ),
+            _ => return Err(anyhow!("Unsupported billing currency: {}", currency)),
+        };
+
+        if product_id.is_empty() {
+            return Err(anyhow!(
+                "Billing is not configured: missing product id for {}",
+                currency_code
+            ));
+        }
+
+        let now = DateTime::now();
+        let order = Order {
+            id: None,
+            user_id,
+            dodo_checkout_session_id: None,
+            checkout_url: None,
+            expires_at: None,
+            dodo_customer_id: user.dodo_customer_id.clone(),
+            dodo_subscription_id: None,
+            dodo_payment_id: None,
+            product_id: product_id.to_string(),
+            plan: PLAN_PRO.to_string(),
+            billing_cycle: "monthly".to_string(),
+            amount,
+            currency: currency_code.clone(),
+            status: ORDER_STATUS_PENDING.to_string(),
+            failure_reason: None,
+            metadata: doc! {
+                "user_id": user_id.to_hex(),
+            },
+            created_at: now,
+            updated_at: now,
+        };
+        let order = self.repo.create_order(order).await?;
+        let order_id = order
+            .id
+            .ok_or_else(|| anyhow!("Order was created without an id"))?;
+        let order_id_str = order_id.to_hex();
+
+        let mut customer = serde_json::Map::new();
+        customer.insert("email".to_string(), json!(user.email));
+        if let Some(name) = user.name.as_deref() {
+            if !name.trim().is_empty() {
+                customer.insert("name".to_string(), json!(name));
+            }
+        }
+
+        let return_url = format!(
+            "{}/billing/success?order_id={}",
+            self.frontend_url.trim_end_matches('/'),
+            order_id_str
+        );
+        let body = json!({
+            "product_cart": [{
+                "product_id": product_id,
+                "quantity": 1,
+            }],
+            "customer": customer,
+            "return_url": return_url,
+            "metadata": {
+                "user_id": user_id.to_hex(),
+                "order_id": order_id_str,
+            },
+        });
+
+        let response = self
+            .http_client
+            .post(format!("{}/checkouts", self.api_base.trim_end_matches('/')))
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let _ = self
+                .repo
+                .abandon_order(
+                    &order_id,
+                    Some(format!("checkout_create_failed_{}", status.as_u16())),
+                )
+                .await;
+            return Err(anyhow!(
+                "Dodo checkout creation failed with status {}",
+                status.as_u16()
+            ));
+        }
+
+        let payload: Value = response.json().await?;
+        let session_id = payload
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Dodo checkout response missing session_id"))?
+            .to_string();
+        let checkout_url = payload
+            .get("checkout_url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Dodo checkout response missing checkout_url"))?
+            .to_string();
+        let expires_at = parse_datetime_value(payload.get("expires_at"));
+
+        self.repo
+            .update_order_checkout(&order_id, &session_id, &checkout_url, expires_at)
+            .await?;
+
+        Ok(CheckoutResponse {
+            checkout_url,
+            session_id,
+            order_id: order_id_str,
+        })
+    }
+
+    pub async fn get_status(&self, user_id_str: &str) -> Result<BillingStatusResponse> {
+        let user_id = ObjectId::parse_str(user_id_str)?;
+        let user = self
+            .auth_repo
+            .find_by_id(&user_id)
+            .await?
+            .ok_or_else(|| anyhow!("User not found"))?;
+
+        let subscriptions = self.repo.find_subscriptions_by_user(&user_id).await?;
+        let now = DateTime::now();
+        let active = subscriptions
+            .iter()
+            .find(|subscription| subscription_is_entitled(subscription, now));
+
+        Ok(BillingStatusResponse {
+            plan: user.plan,
+            subscription_status: user.subscription_status,
+            active_subscription_id: user.active_subscription_id,
+            current_period_end: active.and_then(|sub| sub.current_period_end.map(|dt| dt.timestamp_millis())),
+            cancel_at_period_end: active.map(|sub| sub.cancel_at_period_end).unwrap_or(false),
+        })
+    }
+
+    pub async fn handle_webhook(
+        &self,
+        headers: &HeaderMap,
+        raw_body: &[u8],
+    ) -> Result<WebhookResult> {
+        self.verify_webhook_signature(headers, raw_body)?;
+
+        let webhook_id = header_value(headers, "webhook-id")
+            .ok_or_else(|| anyhow!("Missing webhook-id header"))?
+            .to_string();
+        let payload: Value = serde_json::from_slice(raw_body)?;
+        let event_type = payload
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let event_timestamp = header_value(headers, "webhook-timestamp")
+            .and_then(|timestamp| timestamp.parse::<i64>().ok())
+            .map(|seconds| DateTime::from_millis(seconds * 1000))
+            .or_else(|| parse_datetime_value(payload.get("timestamp")));
+        let payload_doc = bson::to_document(&payload).unwrap_or_default();
+        let now = DateTime::now();
+
+        let event = WebhookEvent {
+            id: None,
+            webhook_id,
+            event_type: event_type.clone(),
+            event_timestamp,
+            status: WEBHOOK_STATUS_PROCESSING.to_string(),
+            received_at: now,
+            processed_at: None,
+            last_error: None,
+            payload: Some(payload_doc),
+        };
+
+        let event_id = match self.repo.claim_webhook(event).await? {
+            WebhookClaim::Duplicate => return Ok(WebhookResult::Duplicate),
+            WebhookClaim::Process(event_id) | WebhookClaim::Reprocess(event_id) => event_id,
+        };
+
+        match self.process_event(&event_type, &payload).await {
+            Ok(()) => {
+                self.repo.finish_webhook(&event_id, true, None).await?;
+                Ok(WebhookResult::Processed)
+            }
+            Err(err) => {
+                self.repo
+                    .finish_webhook(&event_id, false, Some(err.to_string()))
+                    .await?;
+                Err(err)
+            }
+        }
+    }
+
+    async fn process_event(&self, event_type: &str, payload: &Value) -> Result<()> {
+        let data = payload.get("data").unwrap_or(payload);
+        let user_id = self.resolve_user_id(data).await?;
+
+        if user_id.is_none() {
+            if event_type.starts_with("payment.")
+                || event_type.starts_with("subscription.")
+                || event_type.starts_with("refund.")
+            {
+                return Err(anyhow!(
+                    "Unable to resolve user for webhook event {}",
+                    event_type
+                ));
+            }
+            return Ok(());
+        }
+
+        let user_id = user_id.unwrap();
+
+        if event_type.starts_with("payment.") {
+            self.handle_payment_event(event_type, data, &user_id).await
+        } else if event_type.starts_with("subscription.") {
+            self.handle_subscription_event(event_type, data, &user_id).await
+        } else if event_type.starts_with("refund.") {
+            self.handle_refund_event(data, &user_id).await
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn resolve_user_id(&self, data: &Value) -> Result<Option<ObjectId>> {
+        let metadata = data.get("metadata");
+
+        if let Some(user_id) = metadata
+            .and_then(|value| field_str(value, "user_id"))
+            .and_then(|value| ObjectId::parse_str(value).ok())
+        {
+            return Ok(Some(user_id));
+        }
+
+        if let Some(order_id) = metadata
+            .and_then(|value| field_str(value, "order_id"))
+            .and_then(|value| ObjectId::parse_str(value).ok())
+        {
+            if let Some(order) = self.repo.find_order_by_id(&order_id).await? {
+                return Ok(Some(order.user_id));
+            }
+        }
+
+        if let Some(session_id) = field_str(data, "checkout_session_id")
+            .or_else(|| field_str(data, "session_id"))
+        {
+            if let Some(order) = self.repo.find_order_by_session(session_id).await? {
+                return Ok(Some(order.user_id));
+            }
+        }
+
+        if let Some(subscription_id) = field_str(data, "subscription_id") {
+            if let Some(subscription) = self
+                .repo
+                .find_subscription_by_dodo_id(subscription_id)
+                .await?
+            {
+                return Ok(Some(subscription.user_id));
+            }
+        }
+
+        if let Some(payment_id) = field_str(data, "payment_id") {
+            if let Some(payment) = self.repo.find_payment_by_dodo_id(payment_id).await? {
+                return Ok(Some(payment.user_id));
+            }
+        }
+
+        if let Some(customer_id) = extract_customer_id(data) {
+            return self
+                .repo
+                .find_user_id_by_customer_id(customer_id)
+                .await;
+        }
+
+        Ok(None)
+    }
+
+    async fn handle_payment_event(
+        &self,
+        event_type: &str,
+        data: &Value,
+        user_id: &ObjectId,
+    ) -> Result<()> {
+        let payment_id = field_str(data, "payment_id")
+            .or_else(|| field_str(data, "id"))
+            .ok_or_else(|| anyhow!("Payment event missing payment id"))?;
+        let subscription_id = field_str(data, "subscription_id");
+        let customer_id = extract_customer_id(data);
+        let product_id = field_str(data, "product_id");
+        let amount = extract_amount(data);
+        let currency = field_str(data, "currency").unwrap_or("INR");
+        let order_id = data
+            .get("metadata")
+            .and_then(|value| field_str(value, "order_id"))
+            .and_then(|value| ObjectId::parse_str(value).ok());
+        let metadata = metadata_document(data.get("metadata"));
+        let payment_method = extract_payment_method(data);
+
+        let is_success = event_type == "payment.succeeded";
+        let is_failure = event_type == "payment.failed";
+        let payment_status = if is_success {
+            PAYMENT_STATUS_SUCCEEDED
+        } else if is_failure {
+            PAYMENT_STATUS_FAILED
+        } else {
+            PAYMENT_STATUS_PROCESSING
+        };
+
+        let now = DateTime::now();
+        let payment = Payment {
+            id: None,
+            user_id: *user_id,
+            order_id,
+            subscription_id: None,
+            dodo_payment_id: Some(payment_id.to_string()),
+            dodo_subscription_id: subscription_id.map(str::to_string),
+            dodo_customer_id: customer_id.map(str::to_string),
+            amount,
+            currency: currency.to_string(),
+            status: payment_status.to_string(),
+            payment_method,
+            invoice_id: field_str(data, "invoice_id").map(str::to_string),
+            receipt_url: field_str(data, "receipt_url").map(str::to_string),
+            webhook_event_id: None,
+            refunded_at: None,
+            metadata: metadata.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        self.repo.upsert_payment(payment).await?;
+
+        if is_success {
+            if let Some(order_id) = order_id {
+                self.repo
+                    .complete_order(&order_id, Some(payment_id), subscription_id)
+                    .await?;
+            }
+
+            self.repo
+                .activate_user_pro(
+                    user_id,
+                    customer_id,
+                    subscription_id,
+                    SUBSCRIPTION_STATUS_ACTIVE,
+                )
+                .await?;
+
+            if let Some(subscription_id) = subscription_id {
+                if self
+                    .repo
+                    .find_subscription_by_dodo_id(subscription_id)
+                    .await?
+                    .is_none()
+                {
+                    let period_end = DateTime::from_millis(now.timestamp_millis() + DEFAULT_PERIOD_MS);
+                    let subscription = Subscription {
+                        id: None,
+                        user_id: *user_id,
+                        dodo_subscription_id: subscription_id.to_string(),
+                        dodo_customer_id: customer_id.map(str::to_string),
+                        dodo_product_id: product_id.map(str::to_string),
+                        status: SUBSCRIPTION_STATUS_ACTIVE.to_string(),
+                        plan: PLAN_PRO.to_string(),
+                        currency: currency.to_string(),
+                        amount,
+                        billing_interval: "monthly".to_string(),
+                        billing_interval_count: 1,
+                        current_period_start: Some(now),
+                        current_period_end: Some(period_end),
+                        grace_period_ends_at: None,
+                        next_billing_date: Some(period_end),
+                        cancel_at: None,
+                        cancel_at_period_end: false,
+                        cancelled_at: None,
+                        latest_payment_id: Some(payment_id.to_string()),
+                        metadata,
+                        last_event_at: Some(now),
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    self.repo.upsert_subscription(subscription).await?;
+                }
+            }
+        } else if is_failure {
+            if let Some(order_id) = order_id {
+                self.repo
+                    .abandon_order(&order_id, Some("payment_failed".to_string()))
+                    .await?;
+            }
+            self.repo
+                .set_user_subscription_status(user_id, SUBSCRIPTION_STATUS_PAST_DUE)
+                .await?;
+
+            if let Some(subscription_id) = subscription_id {
+                if let Some(mut subscription) = self
+                    .repo
+                    .find_subscription_by_dodo_id(subscription_id)
+                    .await?
+                {
+                    subscription.status = SUBSCRIPTION_STATUS_PAST_DUE.to_string();
+                    subscription.grace_period_ends_at =
+                        Some(DateTime::from_millis(now.timestamp_millis() + GRACE_PERIOD_MS));
+                    subscription.last_event_at = Some(now);
+                    subscription.updated_at = now;
+                    self.repo.upsert_subscription(subscription).await?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_subscription_event(
+        &self,
+        event_type: &str,
+        data: &Value,
+        user_id: &ObjectId,
+    ) -> Result<()> {
+        let subscription_id = field_str(data, "subscription_id")
+            .or_else(|| field_str(data, "id"))
+            .ok_or_else(|| anyhow!("Subscription event missing subscription id"))?;
+        let status = subscription_status_for_event(event_type);
+        let existing = self
+            .repo
+            .find_subscription_by_dodo_id(subscription_id)
+            .await?;
+        let now = DateTime::now();
+
+        let customer_id = extract_customer_id(data)
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().and_then(|sub| sub.dodo_customer_id.clone()));
+        let product_id = field_str(data, "product_id")
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().and_then(|sub| sub.dodo_product_id.clone()));
+        let currency = field_str(data, "currency")
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().map(|sub| sub.currency.clone()))
+            .unwrap_or_else(|| "INR".to_string());
+        let amount = field_i64(data, "total_amount")
+            .or_else(|| field_i64(data, "amount"))
+            .or_else(|| field_i64(data, "recurring_pre_tax_amount"))
+            .or_else(|| existing.as_ref().map(|sub| sub.amount))
+            .unwrap_or(0);
+        let billing_interval = field_str(data, "billing_interval")
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().map(|sub| sub.billing_interval.clone()))
+            .unwrap_or_else(|| "monthly".to_string());
+        let billing_interval_count = field_i64(data, "billing_interval_count")
+            .map(|value| value as i32)
+            .or_else(|| existing.as_ref().map(|sub| sub.billing_interval_count))
+            .unwrap_or(1);
+        let current_period_start = parse_datetime_value(data.get("current_period_start"))
+            .or_else(|| existing.as_ref().and_then(|sub| sub.current_period_start));
+        let current_period_end = parse_datetime_value(data.get("current_period_end"))
+            .or_else(|| parse_datetime_value(data.get("next_billing_date")))
+            .or_else(|| existing.as_ref().and_then(|sub| sub.current_period_end));
+        let next_billing_date = parse_datetime_value(data.get("next_billing_date"))
+            .or_else(|| existing.as_ref().and_then(|sub| sub.next_billing_date));
+        let cancel_at = parse_datetime_value(data.get("cancel_at"))
+            .or_else(|| parse_datetime_value(data.get("cancelled_at")))
+            .or_else(|| existing.as_ref().and_then(|sub| sub.cancel_at));
+        let cancel_at_period_end = data
+            .get("cancel_at_period_end")
+            .and_then(Value::as_bool)
+            .or_else(|| existing.as_ref().map(|sub| sub.cancel_at_period_end))
+            .unwrap_or(false);
+        let cancelled_at = if status == SUBSCRIPTION_STATUS_CANCELLED {
+            Some(now)
+        } else {
+            existing.as_ref().and_then(|sub| sub.cancelled_at)
+        };
+        let grace_period_ends_at = if matches!(
+            status,
+            SUBSCRIPTION_STATUS_PAST_DUE | SUBSCRIPTION_STATUS_ON_HOLD | SUBSCRIPTION_STATUS_FAILED
+        ) {
+            Some(DateTime::from_millis(now.timestamp_millis() + GRACE_PERIOD_MS))
+        } else {
+            existing.as_ref().and_then(|sub| sub.grace_period_ends_at)
+        };
+        let metadata = {
+            let parsed = metadata_document(data.get("metadata"));
+            if parsed.is_empty() {
+                existing
+                    .as_ref()
+                    .map(|sub| sub.metadata.clone())
+                    .unwrap_or_default()
+            } else {
+                parsed
+            }
+        };
+        let latest_payment_id = field_str(data, "payment_id")
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().and_then(|sub| sub.latest_payment_id.clone()));
+        let created_at = existing
+            .as_ref()
+            .map(|sub| sub.created_at)
+            .unwrap_or(now);
+
+        let subscription = Subscription {
+            id: existing.as_ref().and_then(|sub| sub.id),
+            user_id: *user_id,
+            dodo_subscription_id: subscription_id.to_string(),
+            dodo_customer_id: customer_id.clone(),
+            dodo_product_id: product_id,
+            status: status.to_string(),
+            plan: PLAN_PRO.to_string(),
+            currency,
+            amount,
+            billing_interval,
+            billing_interval_count,
+            current_period_start,
+            current_period_end,
+            grace_period_ends_at,
+            next_billing_date,
+            cancel_at,
+            cancel_at_period_end,
+            cancelled_at,
+            latest_payment_id,
+            metadata,
+            last_event_at: Some(now),
+            created_at,
+            updated_at: now,
+        };
+        self.repo.upsert_subscription(subscription).await?;
+
+        match status {
+            SUBSCRIPTION_STATUS_ACTIVE
+            | SUBSCRIPTION_STATUS_PAST_DUE
+            | SUBSCRIPTION_STATUS_ON_HOLD
+            | SUBSCRIPTION_STATUS_PAUSED
+            | SUBSCRIPTION_STATUS_CANCELLED
+            | SUBSCRIPTION_STATUS_FAILED => {
+                self.repo
+                    .activate_user_pro(
+                        user_id,
+                        customer_id.as_deref(),
+                        Some(subscription_id),
+                        status,
+                    )
+                    .await?;
+            }
+            _ => {
+                self.recalculate_user_plan(user_id).await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_refund_event(&self, data: &Value, user_id: &ObjectId) -> Result<()> {
+        let payment_id = field_str(data, "payment_id").or_else(|| field_str(data, "id"));
+        let subscription_id = field_str(data, "subscription_id");
+        let order_id = data
+            .get("metadata")
+            .and_then(|value| field_str(value, "order_id"))
+            .and_then(|value| ObjectId::parse_str(value).ok());
+
+        if let Some(payment_id) = payment_id {
+            self.repo.mark_payment_refunded(payment_id).await?;
+        }
+        if let Some(order_id) = order_id {
+            self.repo.refund_order(&order_id).await?;
+        }
+        if let Some(subscription_id) = subscription_id {
+            self.repo
+                .mark_subscription_cancelled(subscription_id)
+                .await?;
+        }
+
+        self.recalculate_user_plan(user_id).await
+    }
+
+    async fn recalculate_user_plan(&self, user_id: &ObjectId) -> Result<()> {
+        let subscriptions = self.repo.find_subscriptions_by_user(user_id).await?;
+        let now = DateTime::now();
+
+        if let Some(subscription) = subscriptions
+            .into_iter()
+            .find(|subscription| subscription_is_entitled(subscription, now))
+        {
+            self.repo
+                .activate_user_pro(
+                    user_id,
+                    subscription.dodo_customer_id.as_deref(),
+                    Some(&subscription.dodo_subscription_id),
+                    &subscription.status,
+                )
+                .await?;
+        } else {
+            self.repo
+                .set_user_plan_free(user_id, SUBSCRIPTION_STATUS_EXPIRED)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    fn verify_webhook_signature(&self, headers: &HeaderMap, raw_body: &[u8]) -> Result<()> {
+        if self.webhook_secret.trim().is_empty() {
+            return Err(anyhow!("Webhook secret is not configured"));
+        }
+
+        let webhook_id =
+            header_value(headers, "webhook-id").ok_or_else(|| anyhow!("Missing webhook-id"))?;
+        let timestamp = header_value(headers, "webhook-timestamp")
+            .ok_or_else(|| anyhow!("Missing webhook-timestamp"))?;
+        let signature_header = header_value(headers, "webhook-signature")
+            .ok_or_else(|| anyhow!("Missing webhook-signature"))?;
+
+        let timestamp_seconds: i64 = timestamp
+            .parse()
+            .map_err(|_| anyhow!("Invalid webhook timestamp"))?;
+        let now_seconds = Utc::now().timestamp();
+        if (now_seconds - timestamp_seconds).abs() > 5 * 60 {
+            return Err(anyhow!("Webhook timestamp outside allowed tolerance"));
+        }
+
+        let secret = self
+            .webhook_secret
+            .strip_prefix("whsec_")
+            .unwrap_or(&self.webhook_secret);
+        let key = STANDARD
+            .decode(secret)
+            .unwrap_or_else(|_| secret.as_bytes().to_vec());
+        let body = std::str::from_utf8(raw_body)?;
+        let signed_content = format!("{}.{}.{}", webhook_id, timestamp, body);
+
+        let mut mac = Hmac::<Sha256>::new_from_slice(&key)
+            .map_err(|_| anyhow!("Invalid webhook signing key"))?;
+        mac.update(signed_content.as_bytes());
+        let expected = STANDARD.encode(mac.finalize().into_bytes());
+
+        let valid = signature_header.split_whitespace().any(|part| {
+            part.split_once(',').is_some_and(|(version, signature)| {
+                version == "v1" && constant_time_eq(signature.as_bytes(), expected.as_bytes())
+            })
+        });
+
+        if !valid {
+            return Err(anyhow!("Invalid webhook signature"));
+        }
+
+        Ok(())
+    }
+}
+
+fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.ct_eq(right).into()
+}
+
+fn field_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn field_i64(value: &Value, key: &str) -> Option<i64> {
+    value.get(key).and_then(Value::as_i64)
+}
+
+fn extract_customer_id(value: &Value) -> Option<&str> {
+    field_str(value, "customer_id").or_else(|| {
+        value
+            .get("customer")
+            .and_then(|customer| field_str(customer, "customer_id"))
+            .or_else(|| {
+                value
+                    .get("customer")
+                    .and_then(|customer| field_str(customer, "id"))
+            })
+    })
+}
+
+fn extract_amount(value: &Value) -> i64 {
+    field_i64(value, "total_amount")
+        .or_else(|| field_i64(value, "amount"))
+        .or_else(|| field_i64(value, "recurring_pre_tax_amount"))
+        .unwrap_or(0)
+}
+
+fn extract_payment_method(value: &Value) -> Option<String> {
+    value.get("payment_method").and_then(|payment_method| {
+        payment_method
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| field_str(payment_method, "type").map(str::to_string))
+            .or_else(|| field_str(payment_method, "payment_method").map(str::to_string))
+    })
+}
+
+fn metadata_document(value: Option<&Value>) -> Document {
+    value
+        .and_then(|value| bson::to_document(value).ok())
+        .unwrap_or_default()
+}
+
+fn parse_datetime_value(value: Option<&Value>) -> Option<DateTime> {
+    let value = value?;
+
+    if let Some(text) = value.as_str() {
+        if let Ok(parsed) = ChronoDateTime::parse_from_rfc3339(text) {
+            return Some(DateTime::from_millis(parsed.timestamp_millis()));
+        }
+        if let Ok(seconds) = text.parse::<i64>() {
+            return Some(DateTime::from_millis(seconds * 1000));
+        }
+    }
+
+    if let Some(number) = value.as_i64() {
+        if number.abs() > 10_000_000_000 {
+            return Some(DateTime::from_millis(number));
+        }
+        return Some(DateTime::from_millis(number * 1000));
+    }
+
+    value.as_f64().map(|number| {
+        if number.abs() > 10_000_000_000.0 {
+            DateTime::from_millis(number as i64)
+        } else {
+            DateTime::from_millis((number * 1000.0) as i64)
+        }
+    })
+}
+
+fn subscription_status_for_event(event_type: &str) -> &'static str {
+    match event_type {
+        "subscription.active" | "subscription.renewed" | "subscription.plan_changed" => {
+            SUBSCRIPTION_STATUS_ACTIVE
+        }
+        "subscription.on_hold" => SUBSCRIPTION_STATUS_ON_HOLD,
+        "subscription.past_due" => SUBSCRIPTION_STATUS_PAST_DUE,
+        "subscription.paused" => SUBSCRIPTION_STATUS_PAUSED,
+        "subscription.cancelled" => SUBSCRIPTION_STATUS_CANCELLED,
+        "subscription.expired" => SUBSCRIPTION_STATUS_EXPIRED,
+        "subscription.failed" => SUBSCRIPTION_STATUS_FAILED,
+        _ => SUBSCRIPTION_STATUS_ACTIVE,
+    }
+}
+
+fn subscription_is_entitled(subscription: &Subscription, now: DateTime) -> bool {
+    match subscription.status.as_str() {
+        SUBSCRIPTION_STATUS_ACTIVE => true,
+        SUBSCRIPTION_STATUS_PAST_DUE
+        | SUBSCRIPTION_STATUS_ON_HOLD
+        | SUBSCRIPTION_STATUS_FAILED => subscription
+            .grace_period_ends_at
+            .map(|end| end.timestamp_millis() > now.timestamp_millis())
+            .unwrap_or(true),
+        SUBSCRIPTION_STATUS_CANCELLED => subscription
+            .current_period_end
+            .map(|end| end.timestamp_millis() > now.timestamp_millis())
+            .unwrap_or(false),
+        _ => false,
+    }
+}

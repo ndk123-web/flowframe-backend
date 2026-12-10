@@ -38,6 +38,11 @@ impl AuthService {
             avatar: None,
             password_hash: Some(password_hash),
             type_of_signin: type_of_signin.clone(),
+            plan: crate::models::billing_model::PLAN_FREE.to_string(),
+            dodo_customer_id: None,
+            active_subscription_id: None,
+            subscription_status: None,
+            plan_updated_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -59,6 +64,8 @@ impl AuthService {
                 firebase_uid: created_user.firebase_uid,
                 name: created_user.name,
                 avatar: created_user.avatar,
+                plan: created_user.plan,
+                subscription_status: created_user.subscription_status,
             },
         })
     }
@@ -93,6 +100,8 @@ impl AuthService {
                 firebase_uid: user.firebase_uid,
                 name: user.name,
                 avatar: user.avatar,
+                plan: user.plan,
+                subscription_status: user.subscription_status,
             },
         })
     }
@@ -135,6 +144,8 @@ impl AuthService {
                 firebase_uid: db_user.firebase_uid,
                 name: db_user.name,
                 avatar: db_user.avatar,
+                plan: db_user.plan,
+                subscription_status: db_user.subscription_status,
             },
         })
     }
