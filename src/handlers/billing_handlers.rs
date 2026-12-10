@@ -3,7 +3,7 @@ use crate::services::billing_services::WebhookResult;
 use crate::state::app_state::AppState;
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Extension, Json,
@@ -62,6 +62,32 @@ pub async fn status_handler(
             Json(json!({ "error": err.to_string() })),
         )
             .into_response(),
+    }
+}
+
+/// GET /api/billing/orders/{order_id}/status
+pub async fn order_status_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(auth_user): Extension<AuthUserExtension>,
+    Path(order_id): Path<String>,
+) -> impl IntoResponse {
+    match state
+        .billing_service
+        .get_order_status(&auth_user.user_id, &order_id)
+        .await
+    {
+        Ok(response) => (StatusCode::OK, Json(json!(response))).into_response(),
+        Err(err) => {
+            let message = err.to_string();
+            let status = if message == "Invalid order id" || message == "Invalid user id" {
+                StatusCode::BAD_REQUEST
+            } else if message.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({ "error": message }))).into_response()
+        }
     }
 }
 
