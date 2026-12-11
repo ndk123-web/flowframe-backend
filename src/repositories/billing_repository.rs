@@ -1,11 +1,10 @@
 use crate::models::billing_model::{
-    Order, Payment, Subscription, WebhookEvent, ORDER_STATUS_ABANDONED, ORDER_STATUS_COMPLETED,
-    ORDER_STATUS_REFUNDED, PAYMENT_STATUS_REFUNDED, PLAN_FREE, PLAN_PRO,
-    SUBSCRIPTION_STATUS_CANCELLED, WEBHOOK_STATUS_FAILED, WEBHOOK_STATUS_PROCESSED,
-    WEBHOOK_STATUS_PROCESSING,
+    ORDER_STATUS_ABANDONED, ORDER_STATUS_COMPLETED, ORDER_STATUS_PENDING, ORDER_STATUS_REFUNDED,
+    Order, PAYMENT_STATUS_REFUNDED, PLAN_FREE, PLAN_PRO, Payment, Subscription,
+    WEBHOOK_STATUS_FAILED, WEBHOOK_STATUS_PROCESSED, WEBHOOK_STATUS_PROCESSING, WebhookEvent,
 };
-use anyhow::{anyhow, Result};
-use bson::{doc, oid::ObjectId, Bson, DateTime, Document};
+use anyhow::{Result, anyhow};
+use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
 use futures::TryStreamExt;
 use mongodb::{Collection, Database};
 
@@ -86,6 +85,8 @@ impl BillingRepository {
         order_id: &ObjectId,
         payment_id: Option<&str>,
         subscription_id: Option<&str>,
+        amount: Option<i64>,
+        currency: Option<&str>,
     ) -> Result<()> {
         let mut set = doc! {
             "status": ORDER_STATUS_COMPLETED,
@@ -98,9 +99,21 @@ impl BillingRepository {
         if let Some(subscription_id) = subscription_id {
             set.insert("dodo_subscription_id", subscription_id);
         }
+        if let Some(amount) = amount {
+            set.insert("amount", amount);
+        }
+        if let Some(currency) = currency {
+            set.insert("currency", currency);
+        }
 
         self.order_collection
-            .update_one(doc! { "_id": order_id }, doc! { "$set": set })
+            .update_one(
+                doc! {
+                    "_id": order_id,
+                    "status": { "$in": [ORDER_STATUS_PENDING, ORDER_STATUS_ABANDONED] },
+                },
+                doc! { "$set": set },
+            )
             .await?;
         Ok(())
     }
@@ -115,7 +128,10 @@ impl BillingRepository {
         }
 
         self.order_collection
-            .update_one(doc! { "_id": order_id }, doc! { "$set": set })
+            .update_one(
+                doc! { "_id": order_id, "status": ORDER_STATUS_PENDING },
+                doc! { "$set": set },
+            )
             .await?;
         Ok(())
     }
@@ -144,8 +160,7 @@ impl BillingRepository {
             }
             Err(err) => {
                 let message = err.to_string();
-                if !message.contains("E11000")
-                    && !message.to_lowercase().contains("duplicate key")
+                if !message.contains("E11000") && !message.to_lowercase().contains("duplicate key")
                 {
                     return Err(err.into());
                 }
@@ -154,15 +169,17 @@ impl BillingRepository {
                     .webhook_collection
                     .find_one(doc! { "webhook_id": &event.webhook_id })
                     .await?
-                    .ok_or_else(|| anyhow!("Duplicate webhook insert but existing event missing"))?;
+                    .ok_or_else(|| {
+                        anyhow!("Duplicate webhook insert but existing event missing")
+                    })?;
 
                 let event_id = existing
                     .id
                     .ok_or_else(|| anyhow!("Existing webhook event missing id"))?;
-                let age_ms = DateTime::now().timestamp_millis()
-                    - existing.received_at.timestamp_millis();
-                let is_stale_processing = existing.status == WEBHOOK_STATUS_PROCESSING
-                    && age_ms > 5 * 60 * 1000;
+                let age_ms =
+                    DateTime::now().timestamp_millis() - existing.received_at.timestamp_millis();
+                let is_stale_processing =
+                    existing.status == WEBHOOK_STATUS_PROCESSING && age_ms > 5 * 60 * 1000;
 
                 if existing.status == WEBHOOK_STATUS_FAILED || is_stale_processing {
                     self.webhook_collection
@@ -237,7 +254,10 @@ impl BillingRepository {
         Ok(subscriptions)
     }
 
-    pub async fn upsert_subscription(&self, mut subscription: Subscription) -> Result<Subscription> {
+    pub async fn upsert_subscription(
+        &self,
+        mut subscription: Subscription,
+    ) -> Result<Subscription> {
         let existing = self
             .subscription_collection
             .find_one(doc! { "dodo_subscription_id": &subscription.dodo_subscription_id })
@@ -254,7 +274,10 @@ impl BillingRepository {
             }
             Ok(subscription)
         } else {
-            let insert_result = self.subscription_collection.insert_one(&subscription).await?;
+            let insert_result = self
+                .subscription_collection
+                .insert_one(&subscription)
+                .await?;
             if let Some(inserted_id) = insert_result.inserted_id.as_object_id() {
                 subscription.id = Some(inserted_id);
             }
@@ -304,22 +327,6 @@ impl BillingRepository {
                     "status": PAYMENT_STATUS_REFUNDED,
                     "refunded_at": DateTime::now(),
                     "updated_at": DateTime::now(),
-                }},
-            )
-            .await?;
-        Ok(())
-    }
-
-    pub async fn mark_subscription_cancelled(&self, subscription_id: &str) -> Result<()> {
-        let now = DateTime::now();
-        self.subscription_collection
-            .update_one(
-                doc! { "dodo_subscription_id": subscription_id },
-                doc! { "$set": {
-                    "status": SUBSCRIPTION_STATUS_CANCELLED,
-                    "cancelled_at": now,
-                    "last_event_at": now,
-                    "updated_at": now,
                 }},
             )
             .await?;
@@ -393,10 +400,7 @@ impl BillingRepository {
         Ok(())
     }
 
-    pub async fn find_user_id_by_customer_id(
-        &self,
-        customer_id: &str,
-    ) -> Result<Option<ObjectId>> {
+    pub async fn find_user_id_by_customer_id(&self, customer_id: &str) -> Result<Option<ObjectId>> {
         let user = self
             .user_collection
             .find_one(doc! { "dodo_customer_id": customer_id })

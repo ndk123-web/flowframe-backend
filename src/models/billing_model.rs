@@ -1,5 +1,5 @@
-use bson::oid::ObjectId;
 use bson::DateTime;
+use bson::oid::ObjectId;
 use serde::{Deserialize, Serialize};
 
 pub const PLAN_FREE: &str = "free";
@@ -20,6 +20,7 @@ pub const SUBSCRIPTION_STATUS_FAILED: &str = "failed";
 
 pub const PAYMENT_STATUS_SUCCEEDED: &str = "succeeded";
 pub const PAYMENT_STATUS_FAILED: &str = "failed";
+pub const PAYMENT_STATUS_CANCELLED: &str = "cancelled";
 pub const PAYMENT_STATUS_PROCESSING: &str = "processing";
 pub const PAYMENT_STATUS_REFUNDED: &str = "refunded";
 
@@ -95,6 +96,8 @@ pub struct Subscription {
     pub metadata: bson::Document,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_event_at: Option<DateTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_provider_event_at: Option<DateTime>,
     pub created_at: DateTime,
     pub updated_at: DateTime,
 }
