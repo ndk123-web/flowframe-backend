@@ -16,6 +16,68 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::sleep;
 
+fn gemini_model_candidates(configured_model: &str) -> Vec<String> {
+    let preferred_model = "gemini-4-hydrogen";
+    let configured_model = configured_model.trim();
+    let fallback_model = if configured_model.is_empty() || configured_model == preferred_model {
+        "gemini-flash-latest"
+    } else {
+        configured_model
+    };
+
+    vec![preferred_model.to_string(), fallback_model.to_string()]
+}
+
+fn should_try_next_gemini_key(status: u16) -> bool {
+    status == 401 || status == 403
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gemini_model_candidates, should_try_next_gemini_key};
+
+    #[test]
+    fn hydrogen_is_first_and_configured_model_follows() {
+        assert_eq!(
+            gemini_model_candidates("gemini-flash-latest"),
+            vec![
+                "gemini-4-hydrogen".to_string(),
+                "gemini-flash-latest".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn hydrogen_is_not_duplicated_when_configured() {
+        assert_eq!(
+            gemini_model_candidates("gemini-4-hydrogen"),
+            vec![
+                "gemini-4-hydrogen".to_string(),
+                "gemini-flash-latest".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_config_uses_flash_latest_after_hydrogen() {
+        assert_eq!(
+            gemini_model_candidates(""),
+            vec![
+                "gemini-4-hydrogen".to_string(),
+                "gemini-flash-latest".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn rotates_keys_only_for_authentication_failures() {
+        assert!(should_try_next_gemini_key(401));
+        assert!(should_try_next_gemini_key(403));
+        assert!(!should_try_next_gemini_key(429));
+        assert!(!should_try_next_gemini_key(503));
+    }
+}
+
 #[derive(Clone)]
 pub struct AiService {
     ai_repo: AiRepository,
@@ -23,7 +85,7 @@ pub struct AiService {
     workspace_repo: WorkspaceRepository,
     diagram_repo: DiagramRepository,
     http_client: Client,
-    gemini_api_key: String,
+    gemini_api_keys: Vec<String>,
     gemini_model: String,
     openrouter_api_key: String,
 }
@@ -34,7 +96,7 @@ impl AiService {
         auth_repo: AuthRepository,
         workspace_repo: WorkspaceRepository,
         diagram_repo: DiagramRepository,
-        gemini_api_key: String,
+        gemini_api_keys: Vec<String>,
         gemini_model: String,
         openrouter_api_key: String,
     ) -> Self {
@@ -49,7 +111,7 @@ impl AiService {
             workspace_repo,
             diagram_repo,
             http_client,
-            gemini_api_key,
+            gemini_api_keys,
             gemini_model,
             openrouter_api_key,
         }
@@ -125,8 +187,8 @@ impl AiService {
         let system_prompt = self.build_system_prompt();
         let prompt_payload = self.build_gemini_payload(&system_prompt, &history, &req, normalized_mode);
 
-        if self.gemini_api_key.trim().is_empty() {
-            return Err(anyhow!("Gemini API key is not configured on the server."));
+        if self.gemini_api_keys.is_empty() && self.openrouter_api_key.trim().is_empty() {
+            return Err(anyhow!("No AI provider API key is configured on the server."));
         }
 
         // 6. Call Gemini API with Multi-Model Fallback and Retry Logic (handles 503 & 429)
@@ -224,75 +286,99 @@ impl AiService {
     /// Calls Gemini API with automatic retries and model fallback.
     /// If ALL Gemini models fail (e.g. 503 overload), falls back to OpenRouter.
     async fn call_gemini_with_fallback(&self, payload: &Value) -> Result<String> {
-        // Exclusively use gemini-3.8-flash; all other Gemini models removed.
-        // If gemini-3.8-flash fails or is overloaded, falls back directly to OpenRouter.
-        let candidate_models = vec![
-            if self.gemini_model.trim().is_empty() {
-                "gemini-3.8-flash".to_string()
-            } else {
-                self.gemini_model.clone()
-            }
-        ];
+        let candidate_models = gemini_model_candidates(&self.gemini_model);
 
-        let mut last_error = String::new();
+        let mut last_error = if self.gemini_api_keys.is_empty() {
+            "No Gemini API keys configured".to_string()
+        } else {
+            String::new()
+        };
+        let mut key_index = 0;
 
         for model in &candidate_models {
+            if key_index >= self.gemini_api_keys.len() {
+                break;
+            }
+
             let api_url = format!(
                 "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
                 model
             );
 
-            // Up to 2 attempts per candidate model
-            for attempt in 1..=2u64 {
-                let response_res = self
-                    .http_client
-                    .post(&api_url)
-                    .header("Content-Type", "application/json")
-                    .header("X-goog-api-key", &self.gemini_api_key)
-                    .json(payload)
-                    .send()
-                    .await;
+            let mut try_next_key = false;
+            while key_index < self.gemini_api_keys.len() {
+                let api_key = &self.gemini_api_keys[key_index];
+                for attempt in 1..=2u64 {
+                    let response_res = self
+                        .http_client
+                        .post(&api_url)
+                        .header("Content-Type", "application/json")
+                        .header("X-goog-api-key", api_key)
+                        .json(payload)
+                        .send()
+                        .await;
 
-                match response_res {
-                    Ok(response) => {
-                        let status = response.status();
-                        if status.is_success() {
-                            let gemini_resp: Value = response
-                                .json()
-                                .await
-                                .map_err(|e| anyhow!("Failed to parse Gemini response: {}", e))?;
+                    match response_res {
+                        Ok(response) => {
+                            let status = response.status();
+                            if status.is_success() {
+                                let gemini_resp: Value = response
+                                    .json()
+                                    .await
+                                    .map_err(|e| anyhow!("Failed to parse Gemini response: {}", e))?;
 
-                            let text = gemini_resp["candidates"][0]["content"]["parts"][0]["text"]
-                                .as_str()
-                                .ok_or_else(|| anyhow!("Empty text received from Gemini"))?;
+                                let text = gemini_resp["candidates"][0]["content"]["parts"][0]["text"]
+                                    .as_str()
+                                    .ok_or_else(|| anyhow!("Empty text received from Gemini"))?;
 
-                            tracing::info!("Gemini model {} responded successfully", model);
-                            return Ok(text.to_string());
-                        }
+                                tracing::info!("Gemini model {} responded successfully", model);
+                                return Ok(text.to_string());
+                            }
 
-                        let err_text = response.text().await.unwrap_or_default();
-                        last_error = format!("Model {} returned ({}): {}", model, status, err_text);
-                        tracing::warn!("Gemini model {} failed: {}", model, last_error);
+                            // Rotate credentials only for rejected keys, not quota/rate-limit responses.
+                            if should_try_next_gemini_key(status.as_u16()) {
+                                last_error = format!(
+                                    "Gemini model {} rejected a configured API key ({})",
+                                    model, status
+                                );
+                                tracing::warn!(
+                                    "Gemini model {} rejected a configured API key ({}); trying the next key",
+                                    model,
+                                    status
+                                );
+                                try_next_key = true;
+                                break;
+                            }
 
-                        // Retryable: 503 (Overloaded) or 429 (Rate Limit) — back off then try next model
-                        if status.as_u16() == 503 || status.as_u16() == 429 {
-                            if attempt < 2 {
+                            let err_text = response.text().await.unwrap_or_default();
+                            last_error =
+                                format!("Model {} returned ({}): {}", model, status, err_text);
+                            tracing::warn!("Gemini model {} failed: {}", model, last_error);
+
+                            if (status.as_u16() == 503 || status.as_u16() == 429) && attempt < 2 {
                                 sleep(Duration::from_millis(700 * attempt)).await;
                                 continue;
                             }
-                            // 2nd attempt also failed — try next Gemini model
-                            break;
-                        } else {
-                            // Non-retryable HTTP error on this model, try next immediately
                             break;
                         }
-                    }
-                    Err(e) => {
-                        last_error = format!("Network error connecting to Gemini model {}: {}", model, e);
-                        tracing::warn!("{}", last_error);
-                        sleep(Duration::from_millis(400)).await;
+                        Err(e) => {
+                            last_error = format!(
+                                "Network error connecting to Gemini model {}: {}",
+                                model, e
+                            );
+                            tracing::warn!("{}", last_error);
+                            sleep(Duration::from_millis(400)).await;
+                        }
                     }
                 }
+
+                if try_next_key {
+                    key_index += 1;
+                    try_next_key = false;
+                    continue;
+                }
+
+                break;
             }
         }
 
@@ -309,6 +395,7 @@ impl AiService {
                 tracing::info!("OpenRouter fallback succeeded");
                 return Ok(text);
             }
+
             Err(or_err) => {
                 tracing::error!("OpenRouter fallback also failed: {}", or_err);
             }
