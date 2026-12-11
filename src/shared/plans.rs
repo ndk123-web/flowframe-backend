@@ -6,9 +6,9 @@ pub const FREE_MONTHLY_AI_PROMPTS: i32 = 3;
 
 pub const PRO_MAX_WORKSPACES: usize = 60;
 pub const PRO_MAX_DIAGRAMS_PER_WORKSPACE: usize = 100;
-pub const PRO_MAX_NODES_PER_DIAGRAM: usize = 150;
+pub const PRO_MAX_NODES_PER_DIAGRAM: usize = 500;
 pub const PRO_DAILY_SIMULATIONS: i32 = 300;
-pub const PRO_MONTHLY_AI_PROMPTS: i32 = 60;
+pub const PRO_MONTHLY_AI_PROMPTS: i32 = 200;
 
 pub const PRO_OWNER_EMAILS: [&str; 1] = ["navnathkadam284@gmail.com"];
 
