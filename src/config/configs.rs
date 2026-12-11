@@ -32,16 +32,16 @@ impl Config {
         let openrouter_api_key = env::var("OPENROUTER_API_KEY").unwrap_or_default();
         let dodo_api_base = env::var("DODO_API_BASE")
             .unwrap_or_else(|_| "https://test.dodopayments.com".to_string());
-        let dodo_api_key = env::var("DODO_API_KEY")
+        let dodo_api_key = env::var("DODO_TEST_APIKEY")
             .or_else(|_| env::var("DODO_LIVE_APIKEY"))
             .unwrap_or_default();
-        let dodo_webhook_secret = env::var("DODO_WEBHOOK_SECRET")
+        let dodo_webhook_secret = env::var("DODO_WEBHOOK_APIKEY")
             .or_else(|_| env::var("DODO_PRO_WEBHOOK_APIKEY"))
             .unwrap_or_default();
-        let dodo_product_id_inr = env::var("DODO_PRO_PRODUCTID_INR")
+        let dodo_product_id_inr = env::var("DODO_PRO_PRODUCTID")
             .or_else(|_| env::var("DODO_PRO_LIVE_PRODUCTID"))
             .unwrap_or_default();
-        let dodo_product_id_usd = env::var("DODO_PRO_PRODUCTID_USD")
+        let dodo_product_id_usd = env::var("DODO_PRO_PRODUCTID")
             .unwrap_or_default();
         let frontend_url = env::var("FRONTEND_URL")
             .unwrap_or_else(|_| "http://localhost:3000".to_string());
