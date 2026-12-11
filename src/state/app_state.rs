@@ -48,7 +48,7 @@ impl AppState {
             auth_repo.clone(),
             workspace_repo.clone(),
             diagram_repo.clone(),
-            config.gemini_api_key.clone(),
+            config.gemini_api_keys.clone(),
             config.gemini_model.clone(),
             config.openrouter_api_key.clone(),
         );

@@ -5,7 +5,7 @@ pub struct Config {
     pub database_url: String,
     pub database_name: String,
     pub jwt_secret: String,
-    pub gemini_api_key: String,
+    pub gemini_api_keys: Vec<String>,
     pub gemini_model: String,
     pub openrouter_api_key: String,
     pub dodo_api_base: String,
@@ -24,9 +24,20 @@ impl Config {
             .unwrap_or_else(|_| "flowframe".to_string());
         let jwt_secret = env::var("JWT_SECRET")
             .unwrap_or_else(|_| "default_super_secret_key_12345".to_string());
-        let gemini_api_key = env::var("GEMINI_API_KEY")
-            .or_else(|_| env::var("GEMINI_API"))
-            .unwrap_or_default();
+        let mut gemini_api_keys = Vec::new();
+        for name in [
+            "GEMINI_API",
+            "GEMINI_API_2",
+            "GEMINI_API_3",
+            "GEMINI_API_4",
+        ] {
+            if let Ok(key) = env::var(name) {
+                let key = key.trim().to_string();
+                if !key.is_empty() && !gemini_api_keys.contains(&key) {
+                    gemini_api_keys.push(key);
+                }
+            }
+        }
         let gemini_model = env::var("GEMINI_MODEL")
             .unwrap_or_else(|_| "gemini-flash-latest".to_string());
         let openrouter_api_key = env::var("OPENROUTER_API_KEY").unwrap_or_default();
@@ -50,7 +61,7 @@ impl Config {
             database_url,
             database_name,
             jwt_secret,
-            gemini_api_key,
+            gemini_api_keys,
             gemini_model,
             openrouter_api_key,
             dodo_api_base,
