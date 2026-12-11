@@ -616,8 +616,8 @@ impl BillingService {
             .repo
             .find_subscription_by_dodo_id(subscription_id)
             .await?;
-        let status = subscription_status_from_payload(data)
-            .or_else(|| subscription_status_for_event(event_type))
+        let status = subscription_status_for_event(event_type)
+            .or_else(|| subscription_status_from_payload(data))
             .or_else(|| {
                 existing
                     .as_ref()
@@ -731,7 +731,7 @@ impl BillingService {
         };
         self.repo.upsert_subscription(subscription).await?;
 
-        self.recalculate_user_plan(user_id).await?;
+        self.recalculate_user_plan(user_id, status).await?;
 
         Ok(())
     }
@@ -756,10 +756,15 @@ impl BillingService {
                 .await?;
         }
 
-        self.recalculate_user_plan(user_id).await
+        self.recalculate_user_plan(user_id, SUBSCRIPTION_STATUS_CANCELLED)
+            .await
     }
 
-    async fn recalculate_user_plan(&self, user_id: &ObjectId) -> Result<()> {
+    async fn recalculate_user_plan(
+        &self,
+        user_id: &ObjectId,
+        fallback_status: &str,
+    ) -> Result<()> {
         let subscriptions = self.repo.find_subscriptions_by_user(user_id).await?;
         let now = DateTime::now();
 
@@ -777,7 +782,7 @@ impl BillingService {
                 .await?;
         } else {
             self.repo
-                .set_user_plan_free(user_id, SUBSCRIPTION_STATUS_EXPIRED)
+                .set_user_plan_free(user_id, fallback_status)
                 .await?;
         }
 
@@ -956,10 +961,6 @@ fn subscription_is_entitled(subscription: &Subscription, now: DateTime) -> bool 
             .grace_period_ends_at
             .map(|end| end.timestamp_millis() > now.timestamp_millis())
             .unwrap_or(false),
-        SUBSCRIPTION_STATUS_CANCELLED => subscription
-            .current_period_end
-            .map(|end| end.timestamp_millis() > now.timestamp_millis())
-            .unwrap_or(false),
         _ => false,
     }
 }
@@ -1012,8 +1013,20 @@ mod tests {
             Some(SUBSCRIPTION_STATUS_ACTIVE)
         );
         assert_eq!(
+            subscription_status_for_event("subscription.renewed"),
+            Some(SUBSCRIPTION_STATUS_ACTIVE)
+        );
+        assert_eq!(
             subscription_status_for_event("subscription.failed"),
             Some(SUBSCRIPTION_STATUS_FAILED)
+        );
+        assert_eq!(
+            subscription_status_for_event("subscription.cancelled"),
+            Some(SUBSCRIPTION_STATUS_CANCELLED)
+        );
+        assert_eq!(
+            subscription_status_for_event("subscription.expired"),
+            Some(SUBSCRIPTION_STATUS_EXPIRED)
         );
         assert_eq!(
             subscription_status_for_event("subscription.update_payment_method"),
@@ -1068,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_access_ends_with_period() {
+    fn cancelled_is_never_entitled() {
         let now = DateTime::now();
         let future_end = test_subscription(
             SUBSCRIPTION_STATUS_CANCELLED,
@@ -1081,7 +1094,7 @@ mod tests {
             Some(DateTime::from_millis(now.timestamp_millis() - 1)),
         );
 
-        assert!(subscription_is_entitled(&future_end, now));
+        assert!(!subscription_is_entitled(&future_end, now));
         assert!(!subscription_is_entitled(&past_end, now));
     }
 }
