@@ -9,6 +9,19 @@ use crate::shared::plans;
 use anyhow::{anyhow, Result};
 use bson::oid::ObjectId;
 use bson::DateTime;
+use serde_json::Value;
+
+fn architecture_node_count(nodes: &Value) -> usize {
+    nodes
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|node| node.get("type").and_then(Value::as_str) != Some("shapeNode"))
+                .count()
+        })
+        .unwrap_or(0)
+}
 
 #[derive(Clone)]
 pub struct DiagramService {
@@ -70,6 +83,16 @@ impl DiagramService {
         let nodes = req.nodes.unwrap_or(default_nodes);
         let edges = req.edges.unwrap_or(default_edges);
         let configs = req.configs.unwrap_or(default_configs);
+
+        let node_limit = plans::node_limit(&user.plan, &user.email);
+        let node_count = architecture_node_count(&nodes);
+        if node_count > node_limit {
+            return Err(anyhow!(
+                "Node limit reached ({}/{} for your plan)",
+                node_count,
+                node_limit
+            ));
+        }
 
         let new_diagram = Diagram {
             id: None,
@@ -226,13 +249,32 @@ impl DiagramService {
             .await?
             .ok_or_else(|| anyhow!("Diagram not found"))?;
 
+        let user = self
+            .auth_repo
+            .find_by_id(&user_id)
+            .await?
+            .ok_or_else(|| anyhow!("User not found"))?;
+
+        let existing_nodes = existing.nodes;
+        let existing_node_count = architecture_node_count(&existing_nodes);
+
         let title = req.title.unwrap_or(existing.title);
         let description = req.description.or(existing.description);
         let version = req.version.unwrap_or(existing.version);
-        let nodes = req.nodes.unwrap_or(existing.nodes);
+        let nodes = req.nodes.unwrap_or(existing_nodes);
         let edges = req.edges.unwrap_or(existing.edges);
         let configs = req.configs.unwrap_or(existing.configs);
         let viewport = req.viewport.or(existing.viewport);
+
+        let node_limit = plans::node_limit(&user.plan, &user.email);
+        let node_count = architecture_node_count(&nodes);
+        if node_count > node_limit && node_count > existing_node_count {
+            return Err(anyhow!(
+                "Node limit reached ({}/{} for your plan)",
+                node_count,
+                node_limit
+            ));
+        }
 
         let updated = self
             .diagram_repo

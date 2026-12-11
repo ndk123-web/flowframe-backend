@@ -53,3 +53,11 @@ pub fn diagram_limit(plan: &str, email: &str) -> usize {
         FREE_MAX_DIAGRAMS_PER_WORKSPACE
     }
 }
+
+pub fn node_limit(plan: &str, email: &str) -> usize {
+    if is_pro_plan(plan, email) {
+        PRO_MAX_NODES_PER_DIAGRAM
+    } else {
+        FREE_MAX_NODES_PER_DIAGRAM
+    }
+}

@@ -19,8 +19,8 @@ use sha2::Sha256;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 
-const INR_AMOUNT_PAISE: i64 = 39900;
-const USD_AMOUNT_CENTS: i64 = 799;
+const INR_AMOUNT_PAISE: i64 = 19900;
+const USD_AMOUNT_CENTS: i64 = 499;
 const GRACE_PERIOD_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 const DEFAULT_PERIOD_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
